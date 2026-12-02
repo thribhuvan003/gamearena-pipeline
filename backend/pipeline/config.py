@@ -12,5 +12,13 @@ DB_SSLMODE = os.environ.get("DB_SSLMODE", "disable")
 BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "200"))
 WAIT_SECONDS = int(os.environ.get("WAIT_SECONDS", "30"))
 
+# When a session is ready to classify, in data time (the newest recorded event): ended and quiet for SETTLE_MINUTES,
+# or quiet for INACTIVE_HOURS without ever sending session_ended. LOOKBACK_HOURS bounds how far back each round looks.
+SETTLE_MINUTES = int(os.environ.get("SETTLE_MINUTES", "10"))
+INACTIVE_HOURS = int(os.environ.get("INACTIVE_HOURS", "2"))
+LOOKBACK_HOURS = int(os.environ.get("LOOKBACK_HOURS", "24"))
+
 if BATCH_SIZE < 1 or WAIT_SECONDS < 1:
     raise SystemExit("BATCH_SIZE and WAIT_SECONDS must be 1 or more")
+if SETTLE_MINUTES < 0 or INACTIVE_HOURS < 1 or LOOKBACK_HOURS <= INACTIVE_HOURS:
+    raise SystemExit("SETTLE_MINUTES must be 0 or more, INACTIVE_HOURS 1 or more, and LOOKBACK_HOURS more than INACTIVE_HOURS")

@@ -10,11 +10,11 @@ db := "docker exec -i cockroachdb ./cockroach sql --insecure -d gamearena_analyt
 default:
     @just --list
 
-# Create the five generated tables if missing
+# Create the pipeline's tables if missing (never touches the raw telemetry or the stats table)
 setup:
     {{db}} < backend/sql/setup.sql
 
-# Process pending sessions (just run 20 = at most 20)
+# Classify the sessions that are ready (just run 20 = at most 20)
 run n="":
     cd backend && {{python}} -m pipeline run --once {{ if n == "" { "" } else { "--limit " + n } }}
 
@@ -26,23 +26,27 @@ live:
 facts mode="":
     cd backend && {{python}} -m pipeline facts {{ if mode == "all" { "--all" } else { "" } }}
 
+# After changing pipeline/rules.py: mark every session as not processed, so the next just run classifies all of them again with the new rules
+reclassify:
+    {{db}} -e "DELETE FROM processed_sessions WHERE true;"
+
 # Show processing status
 status:
     cd backend && {{python}} -m pipeline status
 
-# Validate the results
+# Recompute the results in plain SQL and compare (every *_missing / *_extra / *_wrong must be 0)
 check:
     {{db}} < backend/sql/check.sql
 
-# Four main analytics summaries
+# Client connections: video or not, how they ended, error causes, patterns, rejoins
 report:
     {{db}} < backend/sql/report.sql
 
-# Daily session and connection outcomes
+# Client connections per day
 trends:
     {{db}} < backend/sql/trends.sql
 
-# Detailed errors recorded for failed sessions
+# Every client warn/error signature by category and when it happened (uncategorized first)
 errors:
     {{db}} < backend/sql/errors.sql
 
@@ -50,7 +54,7 @@ errors:
 profile:
     {{db}} < backend/sql/profile.sql
 
-# Check the tagging rules on small made-up sessions (no database needed)
+# Check the rules on real timelines (no database needed; set TEST_DATABASE_URL to a *_test database to also run the SQL end to end)
 test:
     cd backend && {{python}} -m unittest discover -s tests
 
@@ -71,6 +75,6 @@ dashboard:
     cd frontend && npm install && npm run dev
 
 # Clear the generated tables (raw telemetry is not touched)
-[confirm("Delete every row in session_tags, connection_tags, pipeline_runs, session_facts and error_events?")]
+[confirm("Delete every row in client_events, client_outcomes, processed_sessions, pipeline_runs, session_facts and error_events?")]
 reset:
-    {{db}} -e "DELETE FROM session_tags WHERE true; DELETE FROM connection_tags WHERE true; DELETE FROM pipeline_runs WHERE true; DELETE FROM session_facts WHERE true; DELETE FROM error_events WHERE true;"
+    {{db}} -e "DELETE FROM client_events WHERE true; DELETE FROM client_outcomes WHERE true; DELETE FROM processed_sessions WHERE true; DELETE FROM pipeline_runs WHERE true; DELETE FROM session_facts WHERE true; DELETE FROM error_events WHERE true;"

@@ -1,38 +1,30 @@
--- Four primary analytics reports. Sessions and client connections are different units.
+-- report.sql (just report): the client-level picture. One row = one client connection; a session can have several.
 
--- 1. Session outcomes: did an ended session record a successful connection?
-SELECT count(*) AS sessions,
-       count(*) FILTER (WHERE tag = 'connected') AS connected,
-       count(*) FILTER (WHERE tag = 'failed') AS failed,
-       count(*) FILTER (WHERE tag = 'no_attempt') AS no_attempt,
-       round(100.0 * count(*) FILTER (WHERE tag = 'connected') / nullif(count(*), 0), 1) AS connected_percent
-FROM session_tags;
+-- 1. Client connections: did video start, and how did they end. Rows don't overlap and add up to all connections.
+SELECT CASE WHEN video_at IS NOT NULL THEN 'video' ELSE 'no video' END AS video,
+       end_reason,
+       count(*) AS connections,
+       round(100.0 * count(*) / sum(count(*)) OVER (PARTITION BY CASE WHEN video_at IS NOT NULL THEN 'video' ELSE 'no video' END), 1) AS percent_of_group
+FROM client_outcomes
+GROUP BY 1, 2
+ORDER BY 1 DESC, 3 DESC;
 
--- 2. Client connection outcomes: how many individual connections recorded success?
-SELECT count(*) AS client_connections,
-       count(*) FILTER (WHERE tag = 'connected') AS connected,
-       count(*) FILTER (WHERE tag = 'not_connected') AS not_connected,
-       count(*) FILTER (WHERE tag = 'unknown') AS unknown,
-       round(100.0 * count(*) FILTER (WHERE tag = 'connected') / nullif(count(*), 0), 1) AS connected_percent
-FROM connection_tags;
+-- 2. Connections that ended because of an error: which error (its category) and whether video had started.
+SELECT cause, count(*) AS connections, count(*) FILTER (WHERE video_at IS NOT NULL) AS after_video
+FROM client_outcomes
+WHERE end_reason = 'error'
+GROUP BY cause
+ORDER BY connections DESC;
 
--- 3. Failed sessions by assigned reason. This counts sessions, not connections.
-SELECT reason,
-       count(*) AS failed_sessions,
-       round(100.0 * count(*) / sum(count(*)) OVER (), 1) AS percent_of_failed
-FROM session_tags
-WHERE tag = 'failed'
-GROUP BY reason
-ORDER BY failed_sessions DESC;
+-- 3. The most common problem patterns (categories in first-seen order, up to the end). '' = no problem logged.
+SELECT pattern, count(*) AS connections, count(*) FILTER (WHERE video_at IS NOT NULL) AS with_video
+FROM client_outcomes
+GROUP BY pattern
+ORDER BY connections DESC
+LIMIT 20;
 
--- 4. Client connections without recorded success, grouped by assigned reason.
-SELECT c.reason,
-       count(*) AS not_connected_connections,
-       count(DISTINCT c.session_id) AS affected_sessions,
-       count(*) FILTER (WHERE s.tag = 'connected') AS in_connected_sessions,
-       round(100.0 * count(*) / sum(count(*)) OVER (), 1) AS percent_of_not_connected
-FROM connection_tags c
-JOIN session_tags s USING (session_id)
-WHERE c.tag = 'not_connected'
-GROUP BY c.reason
-ORDER BY not_connected_connections DESC;
+-- 4. Rejoins: connections that started within seconds of another one in the same session ending.
+SELECT count(*) AS connections,
+       count(*) FILTER (WHERE rejoin_of IS NOT NULL) AS rejoins,
+       count(*) FILTER (WHERE rejoin_of IS NOT NULL AND video_at IS NULL) AS rejoins_without_video
+FROM client_outcomes;

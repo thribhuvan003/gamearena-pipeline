@@ -10,11 +10,11 @@ WITH ev AS (
 SELECT ev.session_id IS NOT NULL AS has_events,
        coalesce(ev.has_end_event, false) AS has_session_ended_event,
        h.ended_at IS NOT NULL AS has_app_end_time,
-       t.session_id IS NOT NULL AS tagged,
+       p.session_id IS NOT NULL AS processed,
        count(*) AS sessions
 FROM gamearena_source.host_sessions h
 LEFT JOIN ev ON ev.session_id = h.id
-LEFT JOIN session_tags t ON t.session_id = h.id
+LEFT JOIN processed_sessions p ON p.session_id = h.id
 GROUP BY 1, 2, 3, 4
 ORDER BY sessions DESC;
 
@@ -23,19 +23,19 @@ SELECT (SELECT count(*) FROM gamearena_source.host_sessions) AS app_sessions,
        (SELECT count(DISTINCT session_id) FROM session_telemetry_events) AS sessions_with_events,
        (SELECT count(*) FROM (SELECT DISTINCT session_id FROM session_telemetry_events) e
          WHERE NOT EXISTS (SELECT 1 FROM gamearena_source.host_sessions h WHERE h.id = e.session_id)) AS event_sessions_not_in_app,
-       (SELECT count(*) FROM session_tags) AS tagged_sessions,
+       (SELECT count(*) FROM processed_sessions) AS processed_sessions,
        (SELECT count(DISTINCT session_id) FROM session_telemetry_stats) AS sessions_with_stats;
 
--- 2. Client connection coverage: every app client connection by whether any event names it and whether the pipeline tagged it. Rows add up to all app client connections.
+-- 2. Client connection coverage: every app client connection by whether any event names it and how the pipeline says it ended. Rows add up to all app client connections.
 WITH ev AS (
     SELECT DISTINCT connection_id FROM session_telemetry_events WHERE connection_id IS NOT NULL
 )
 SELECT ev.connection_id IS NOT NULL AS has_events,
-       coalesce(t.tag, '(not tagged)') AS tag,
+       coalesce(o.end_reason, '(not processed)') AS end_reason,
        count(*) AS client_connections
 FROM gamearena_source.session_client_connections c
 LEFT JOIN ev ON ev.connection_id = c.id
-LEFT JOIN connection_tags t ON t.connection_id = c.id
+LEFT JOIN client_outcomes o ON o.connection_id = c.id
 GROUP BY 1, 2
 ORDER BY client_connections DESC;
 
@@ -114,36 +114,7 @@ WHERE payload ? 'code' OR payload ? 'errorCode'
 GROUP BY 1, 2, 3, 4, 5
 ORDER BY events DESC;
 
--- 5. Failed sessions per reason, against the evidence behind it (events up to session_ended, like the pipeline). no_error_evidence = no failure event, no failed video state and no error-level event: the reason was reached by elimination.
-WITH ended AS (
-    SELECT session_id, min(recorded_at) AS ended_at
-    FROM session_telemetry_events WHERE event_type = 'session_ended' GROUP BY session_id
-), ev AS (
-    SELECT e.session_id,
-           bool_or(e.payload->>'event' = 'pipeline.connect.failure') AS failure_event,
-           bool_or(e.payload->>'event' = 'webrtc.connection.state' AND e.payload->>'state' = 'failed') AS video_failed,
-           bool_or(coalesce(e.payload->>'event', e.event_type::STRING) = 'host_connected')
-             AND bool_or(coalesce(e.payload->>'event', e.event_type::STRING) = 'client_connected') AS both_joined,
-           bool_or(e.level = 'error') AS any_error
-    FROM session_telemetry_events e
-    JOIN ended d ON d.session_id = e.session_id
-    WHERE e.recorded_at <= d.ended_at
-    GROUP BY e.session_id
-)
-SELECT t.reason,
-       count(*) AS failed_sessions,
-       count(*) FILTER (WHERE ev.failure_event) AS with_failure_event,
-       count(*) FILTER (WHERE ev.video_failed) AS with_failed_video_state,
-       count(*) FILTER (WHERE ev.both_joined) AS host_and_client_joined,
-       count(*) FILTER (WHERE ev.any_error) AS with_any_error_event,
-       count(*) FILTER (WHERE NOT ev.failure_event AND NOT ev.video_failed AND NOT ev.any_error) AS no_error_evidence
-FROM session_tags t
-JOIN ev ON ev.session_id = t.session_id
-WHERE t.tag = 'failed'
-GROUP BY t.reason
-ORDER BY failed_sessions DESC;
-
--- 6. Client reconnects: how many, and how concentrated in a few sessions, with those sessions' tags.
+-- 5. Client reconnects: how many, and how concentrated in a few sessions, and whether any client in those sessions got video.
 WITH r AS (
     SELECT session_id, count(*) AS reconnects
     FROM session_telemetry_events WHERE event_type = 'client_reconnected' GROUP BY session_id
@@ -153,7 +124,8 @@ SELECT count(*) AS sessions_with_reconnects,
        max(r.reconnects) AS most_in_one_session,
        count(*) FILTER (WHERE r.reconnects >= 10) AS sessions_with_10_or_more,
        sum(r.reconnects) FILTER (WHERE r.reconnects >= 10) AS reconnects_in_those,
-       count(*) FILTER (WHERE r.reconnects >= 10 AND t.tag = 'connected') AS of_those_connected,
-       count(*) FILTER (WHERE r.reconnects >= 10 AND t.tag IS NULL) AS of_those_not_tagged
+       count(*) FILTER (WHERE r.reconnects >= 10 AND v.session_id IS NOT NULL) AS of_those_with_video,
+       count(*) FILTER (WHERE r.reconnects >= 10 AND p.session_id IS NULL) AS of_those_not_processed
 FROM r
-LEFT JOIN session_tags t ON t.session_id = r.session_id;
+LEFT JOIN (SELECT DISTINCT session_id FROM client_outcomes WHERE video_at IS NOT NULL) v ON v.session_id = r.session_id
+LEFT JOIN processed_sessions p ON p.session_id = r.session_id;

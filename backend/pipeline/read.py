@@ -1,85 +1,80 @@
-# read.py: asks the database for the next batch of sessions to tag, and their client connections. It only reads, never changes anything.
+# read.py: picks the sessions that are ready to classify and reads their events. It only reads, never changes anything.
+# Time here is data time (the newest recorded event), not the clock, so a restored backup is processed the same way as live data.
 
-# Read the next batch of untagged ended sessions.
-EVENTS_SQL = """
-WITH batch AS (
-    SELECT e.session_id,
-           min(e.recorded_at) AS ended_at
-    FROM session_telemetry_events e
-    WHERE e.event_type = 'session_ended'
-      AND NOT EXISTS (
-          SELECT 1 FROM session_tags t WHERE t.session_id = e.session_id
-      )
-    GROUP BY e.session_id
-    ORDER BY e.session_id
-    LIMIT %(limit)s
-)
-SELECT e.session_id,
-       min(e.recorded_at) AS started_at,
-       array_agg(coalesce(e.payload->>'event', e.event_type::STRING) ORDER BY e.recorded_at, e.id) AS event_names,
-       array_agg(e.payload->>'phase' ORDER BY e.recorded_at, e.id) AS phases,
-       array_agg(e.payload->>'state' ORDER BY e.recorded_at, e.id) AS states
-FROM session_telemetry_events e
-JOIN batch b ON b.session_id = e.session_id
-WHERE e.recorded_at <= b.ended_at
-GROUP BY e.session_id
+from datetime import datetime, timedelta, timezone
+
+from pipeline import config
+
+BEGINNING = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+# The newest event in the telemetry, and the newest event the pipeline has already processed.
+WATERMARKS_SQL = """
+SELECT (SELECT max(recorded_at) FROM session_telemetry_events),
+       (SELECT max(last_event_at) FROM processed_sessions)
 """
 
-
-def read_sessions(conn, limit):                              # Reads the next batch of ended, untagged sessions with their events
-    with conn.cursor() as cursor:
-        cursor.execute(EVENTS_SQL, {"limit": limit})
-        rows = cursor.fetchall()
-
-    sessions = {}
-    for session_id, started_at, event_names, phases, states in rows:
-        sessions[session_id] = {
-            "started_at": started_at,
-            "event_names": event_names,
-            "phases": phases,
-            "states": states,
-        }
-    return sessions
-
-
-# Read client connections for the selected sessions.
-CONNECTIONS_SQL = """
-WITH ended AS (
-    SELECT session_id, min(recorded_at) AS ended_at
+# Sessions that are ready and new or changed: ended and quiet for SETTLE_MINUTES, or quiet for INACTIVE_HOURS (they never sent
+# session_ended). Only sessions with events since the last processed point minus LOOKBACK_HOURS are looked at, so a round
+# never scans the whole table. Oldest first.
+READY_SQL = """
+WITH recent AS (
+    SELECT session_id,
+           max(recorded_at) AS last_event_at,
+           bool_or(event_type::TEXT = 'session_ended') AS ended
     FROM session_telemetry_events
-    WHERE event_type = 'session_ended'
-      AND session_id = ANY(%(ids)s::UUID[])
+    WHERE session_id IN (SELECT DISTINCT session_id FROM session_telemetry_events
+                         WHERE recorded_at > %(since)s AND session_id IS NOT NULL)
     GROUP BY session_id
 )
-SELECT e.connection_id,
-       e.session_id,
-       min(e.recorded_at) AS started_at,
-       count(*) FILTER (WHERE e.source <> 'system') AS app_events,
-       array_agg(coalesce(e.payload->>'event', e.event_type::STRING) ORDER BY e.recorded_at, e.id) AS event_names,
-       array_agg(e.payload->>'phase' ORDER BY e.recorded_at, e.id) AS phases,
-       array_agg(e.payload->>'state' ORDER BY e.recorded_at, e.id) AS states
-FROM session_telemetry_events e
-JOIN ended d ON d.session_id = e.session_id
-WHERE e.connection_role = 'client'
-  AND e.connection_id IS NOT NULL
-  AND e.recorded_at <= d.ended_at
-GROUP BY e.connection_id, e.session_id
+SELECT r.session_id,
+       r.last_event_at,
+       CASE WHEN r.ended THEN 'session_ended' ELSE 'inactive' END AS closed_by
+FROM recent r
+LEFT JOIN processed_sessions p ON p.session_id = r.session_id
+WHERE (p.session_id IS NULL OR r.last_event_at > p.last_event_at)
+  AND ((r.ended AND r.last_event_at <= %(settled_before)s) OR r.last_event_at <= %(inactive_before)s)
+ORDER BY r.last_event_at, r.session_id
 """
 
+# Every event of these sessions, in time order, with only the fields the rules use.
+EVENTS_SQL = """
+SELECT id,
+       session_id,
+       connection_id,
+       connection_role::TEXT,
+       source::TEXT,
+       level::TEXT,
+       coalesce(payload->>'event', event_type::TEXT) AS event,
+       payload->>'state' AS state,
+       coalesce(payload->>'code', payload->>'errorCode') AS code,
+       coalesce(payload->>'reason', payload->>'errorText',
+                nullif(message, coalesce(payload->>'event', event_type::TEXT))) AS text,
+       recorded_at
+FROM session_telemetry_events
+WHERE session_id = ANY(%(ids)s::UUID[])
+ORDER BY session_id, recorded_at, id
+"""
 
-def read_connections(conn, session_ids):                     # Reads the client connections of those sessions with their events
-    with conn.cursor() as cursor:
-        cursor.execute(CONNECTIONS_SQL, {"ids": session_ids})
-        rows = cursor.fetchall()
+EVENT_FIELDS = ("id", "session_id", "connection_id", "role", "source", "level", "event", "state", "code", "text", "at")
 
-    connections = {}
-    for connection_id, session_id, started_at, app_events, event_names, phases, states in rows:
-        connections[connection_id] = {
-            "session_id": session_id,
-            "started_at": started_at,
-            "app_events": app_events,
-            "event_names": event_names,
-            "phases": phases,
-            "states": states,
-        }
-    return connections
+
+def ready_sessions(conn, limit=None):                        # [(session_id, last_event_at, closed_by)] ready to classify, oldest first, at most limit
+    data_now, processed_up_to = conn.execute(WATERMARKS_SQL).fetchone()
+    if data_now is None:
+        return []
+    since = processed_up_to - timedelta(hours=config.LOOKBACK_HOURS) if processed_up_to else BEGINNING
+    parameters = {
+        "since": since,
+        "settled_before": data_now - timedelta(minutes=config.SETTLE_MINUTES),
+        "inactive_before": data_now - timedelta(hours=config.INACTIVE_HOURS),
+    }
+    sql = READY_SQL if limit is None else READY_SQL + " LIMIT %(limit)s"
+    return conn.execute(sql, {**parameters, "limit": limit}).fetchall()
+
+
+def session_events(conn, session_ids):                       # {session_id: [event dict, ...]} in time order
+    sessions = {session_id: [] for session_id in session_ids}
+    for row in conn.execute(EVENTS_SQL, {"ids": list(session_ids)}).fetchall():
+        event = dict(zip(EVENT_FIELDS, row))
+        sessions[event["session_id"]].append(event)
+    return sessions

@@ -1,30 +1,28 @@
-# show.py: prints what the pipeline has done. Only reads, never changes anything.
+# show.py: prints what the pipeline has done (just status). Only reads, never changes anything.
 
-# Sessions per tag.
-TAG_TOTALS_SQL = """
-SELECT tag, count(*) AS sessions
-FROM session_tags
-GROUP BY tag
-ORDER BY sessions DESC
+# Client connections: video or not, by how they ended.
+OUTCOMES_SQL = """
+SELECT video_at IS NOT NULL AS video, end_reason, count(*) AS connections
+FROM client_outcomes
+GROUP BY 1, 2
+ORDER BY 1 DESC, 3 DESC
 """
 
-# Client connections per tag.
-CONNECTION_TOTALS_SQL = """
-SELECT tag, count(*) AS connections
-FROM connection_tags
-GROUP BY tag
-ORDER BY connections DESC
+# Client warn/error events the rules don't know yet (new kinds of problems).
+UNCATEGORIZED_SQL = """
+SELECT count(*), count(DISTINCT signature) FROM client_events WHERE category = 'uncategorized'
 """
 
-# Ended sessions with no tag yet.
-WAITING_SQL = """
-SELECT count(DISTINCT e.session_id)
-FROM session_telemetry_events e
-WHERE e.event_type = 'session_ended'
-  AND NOT EXISTS (SELECT 1 FROM session_tags t WHERE t.session_id = e.session_id)
+# Sessions processed, and sessions with events that are not processed yet (not ready, or new events since).
+SESSIONS_SQL = """
+SELECT (SELECT count(*) FROM processed_sessions),
+       (SELECT count(*) FROM (SELECT session_id, max(recorded_at) AS last_event_at FROM session_telemetry_events
+                              WHERE session_id IS NOT NULL GROUP BY session_id) s
+        LEFT JOIN processed_sessions p USING (session_id)
+        WHERE p.session_id IS NULL OR s.last_event_at > p.last_event_at)
 """
 
-# The last 5 runs that tagged something or failed, with how long each took.
+# The last 5 runs that processed something or failed, with how long each took.
 LAST_RUNS_SQL = """
 SELECT started_at, status, sessions_tagged, finished_at - started_at AS took, error
 FROM pipeline_runs
@@ -34,17 +32,19 @@ LIMIT 5
 """
 
 
-def show_status(conn):                                       # Prints tag totals, sessions waiting and the last 5 runs
-    for name, sql in (("sessions", TAG_TOTALS_SQL), ("client connections", CONNECTION_TOTALS_SQL)):
-        totals = conn.execute(sql).fetchall()
-        breakdown = ", ".join(f"{tag} {count:,}" for tag, count in totals)
-        print(f"Tagged {name}: {sum(count for tag, count in totals):,}   ({breakdown})")
+def show_status(conn):                                       # Prints outcomes, uncategorized events, sessions waiting and the last 5 runs
+    print("Client connections (video, how it ended):")
+    for video, end_reason, connections in conn.execute(OUTCOMES_SQL).fetchall():
+        print(f"  {'video   ' if video else 'no video'}  {end_reason:<16} {connections:,}")
 
-    waiting = conn.execute(WAITING_SQL).fetchone()[0]
-    print(f"Sessions waiting to be tagged: {waiting:,}")
+    events, signatures = conn.execute(UNCATEGORIZED_SQL).fetchone()
+    print(f"Uncategorized client warn/error events: {events:,} ({signatures:,} different signatures)")
+
+    processed, waiting = conn.execute(SESSIONS_SQL).fetchone()
+    print(f"Sessions processed: {processed:,}; not processed yet (still open, or new events since): {waiting:,}")
 
     print("Last runs:")
-    for started_at, status, sessions_tagged, took, error in conn.execute(LAST_RUNS_SQL).fetchall():
+    for started_at, status, sessions, took, error in conn.execute(LAST_RUNS_SQL).fetchall():
         seconds = f"{took.total_seconds():.1f} s" if took is not None else "? s (no finish time recorded)"
-        line = f"  {started_at:%Y-%m-%d %H:%M}  {status:<7} {sessions_tagged:,} sessions in {seconds}"
+        line = f"  {started_at:%Y-%m-%d %H:%M}  {status:<7} {sessions:,} sessions in {seconds}"
         print(line + (f"  ({error})" if error else ""))

@@ -1,25 +1,25 @@
-# __main__.py: the start of the program; functions in the order they run: main -> run_command -> run_one_round -> tag_new_sessions (then the facts refresh), or main -> status_command, or main -> facts_command.
+# __main__.py: the start of the program; functions in the order they run: main -> run_command -> run_one_round -> classify_ready_sessions (then the facts refresh), or main -> status_command, or main -> facts_command.
 
 import argparse
 import time
 
 import psycopg
 
+from pipeline import classify
 from pipeline import config
 from pipeline import db
 from pipeline import read
 from pipeline import show
 from pipeline import store
-from pipeline import tags
 
 
 def main():                                                  # Reads the command (run, status or facts). Called when you type python -m pipeline
-    parser = argparse.ArgumentParser(prog="python -m pipeline", description="Tag GameArena sessions and their client connections.")
+    parser = argparse.ArgumentParser(prog="python -m pipeline", description="Classify GameArena client connections and their warn/error events.")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    run_parser = commands.add_parser("run", help="tag sessions")
-    run_parser.add_argument("--once", action="store_true", help="tag what is waiting, then exit")
-    run_parser.add_argument("--limit", type=int, help="tag at most N sessions, then exit")
+    run_parser = commands.add_parser("run", help="classify sessions that are ready")
+    run_parser.add_argument("--once", action="store_true", help="classify what is waiting, then exit")
+    run_parser.add_argument("--limit", type=int, help="classify at most N sessions, then exit")
 
     commands.add_parser("status", help="show totals and the last runs; changes nothing")
 
@@ -49,7 +49,7 @@ def run_command(args):                                       # Runs one round, o
                 with db.connect() as conn:
                     total = run_one_round(conn, args.limit)
 
-                print(f"Done. {total} sessions tagged this round")
+                print(f"Done. {total} sessions classified this round")
 
             except psycopg.OperationalError as error:
                 if once:
@@ -74,7 +74,7 @@ def run_one_round(conn, limit):                              # Runs one round an
     conn.commit()
 
     try:
-        total = tag_new_sessions(conn, run_id, limit)
+        total = classify_ready_sessions(conn, run_id, limit)
         refreshed = store.refresh_facts(conn)
         print(f"Refreshed facts for {refreshed} sessions with new events")
     except BaseException as error:
@@ -88,39 +88,24 @@ def run_one_round(conn, limit):                              # Runs one round an
     return total
 
 
-def tag_new_sessions(conn, run_id, limit):                   # Per batch: read, tag and save sessions and their client connections
-    total = 0
+def classify_ready_sessions(conn, run_id, limit):            # Finds the ready sessions once, then per batch: read their events, classify, save. Returns how many sessions
+    ready = read.ready_sessions(conn, limit)
 
-    while True:
-        batch_size = config.BATCH_SIZE
+    for start in range(0, len(ready), config.BATCH_SIZE):
+        batch = ready[start:start + config.BATCH_SIZE]
+        events = read.session_events(conn, [session_id for session_id, _, _ in batch])
+        client_events, outcomes = [], []
+        for session_id, _, _ in batch:
+            session_client_events, session_outcomes = classify.classify_session(events[session_id])
+            client_events += session_client_events
+            outcomes += session_outcomes
 
-        if limit is not None:
-            remaining = limit - total
-            if remaining <= 0:
-                return total
-            batch_size = min(batch_size, remaining)
-
-        sessions = read.read_sessions(conn, batch_size)
-
-        if not sessions:
-            return total
-
-        for session in sessions.values():
-            session["tag"] = tags.tag_session(session)
-            session["reason"] = tags.failure_reason(session, session["tag"])
-
-        connections = read.read_connections(conn, list(sessions))
-
-        for connection in connections.values():
-            connection["tag"] = tags.tag_connection(connection)
-            connection["reason"] = tags.failure_reason(connection, connection["tag"])
-
-        store.save_tags(conn, sessions, run_id)
-        store.save_connection_tags(conn, connections, run_id)
+        store.save_sessions(conn, batch, client_events, outcomes, run_id)
         conn.commit()
+        print(f"Saved {len(batch)} sessions: {len(outcomes)} client connections, {len(client_events)} client warn/error events "
+              f"(total {start + len(batch)} of {len(ready)})")
 
-        total += len(sessions)
-        print(f"Saved {len(sessions)} sessions and {len(connections)} client connections (total {total} sessions)")
+    return len(ready)
 
 
 def facts_command(args):                                     # Refreshes session_facts and error_events once (every session with --all). Called by main for python -m pipeline facts

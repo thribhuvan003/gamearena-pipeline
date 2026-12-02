@@ -1,4 +1,5 @@
-# store.py: writes to our 5 tables: the run history (pipeline_runs), the session and client connection tags (session_tags, connection_tags), and the per-session facts and error copies the dashboard reads (session_facts, error_events).
+# store.py: writes the pipeline's tables: the client-level results (client_events, client_outcomes, processed_sessions), the run history (pipeline_runs),
+# and the per-session facts and error copies the current dashboard reads (session_facts, error_events; CockroachDB only).
 
 # Add a 'running' row to the run history and return its ID.
 START_RUN_SQL = """
@@ -12,45 +13,57 @@ def start_run(conn):                                         # Adds a 'running' 
     return conn.execute(START_RUN_SQL).fetchone()[0]
 
 
-# Save session tags in one database call.
-SAVE_SQL = """
-UPSERT INTO session_tags (session_id, tag, reason, started_at, run_id)
-SELECT session_id, tag, reason, started_at, %(run_id)s::UUID
-FROM unnest(%(ids)s::UUID[], %(tags)s::STRING[], %(reasons)s::STRING[], %(started)s::TIMESTAMPTZ[])
-     AS t(session_id, tag, reason, started_at)
+# Replace these sessions' results: drop what an earlier round wrote for them, then insert the new rows (so reprocessing never duplicates).
+DELETE_SQL = [
+    "DELETE FROM client_events WHERE session_id = ANY(%(ids)s::UUID[])",
+    "DELETE FROM client_outcomes WHERE session_id = ANY(%(ids)s::UUID[])",
+    "DELETE FROM processed_sessions WHERE session_id = ANY(%(ids)s::UUID[])",
+]
+
+INSERT_EVENTS_SQL = """
+INSERT INTO client_events (id, session_id, connection_id, recorded_at, source, level, event, signature, category, period, run_id)
+SELECT id, session_id, connection_id, recorded_at, source, level, event, signature, category, period, %(run_id)s::UUID
+FROM unnest(%(id)s::UUID[], %(session_id)s::UUID[], %(connection_id)s::UUID[], %(recorded_at)s::TIMESTAMPTZ[],
+            %(source)s::TEXT[], %(level)s::TEXT[], %(event)s::TEXT[], %(signature)s::TEXT[], %(category)s::TEXT[], %(period)s::TEXT[])
+     AS t(id, session_id, connection_id, recorded_at, source, level, event, signature, category, period)
 """
 
-
-def save_tags(conn, sessions, run_id):                       # Saves a batch of sessions to session_tags in one call
-    parameters = {
-        "ids": list(sessions.keys()),
-        "tags": [session["tag"] for session in sessions.values()],
-        "reasons": [session["reason"] for session in sessions.values()],
-        "started": [session["started_at"] for session in sessions.values()],
-        "run_id": run_id,
-    }
-    conn.execute(SAVE_SQL, parameters)
-
-
-# Save client connection tags in one database call.
-SAVE_CONNECTIONS_SQL = """
-UPSERT INTO connection_tags (connection_id, session_id, tag, reason, started_at, run_id)
-SELECT connection_id, session_id, tag, reason, started_at, %(run_id)s::UUID
-FROM unnest(%(ids)s::UUID[], %(sessions)s::UUID[], %(tags)s::STRING[], %(reasons)s::STRING[], %(started)s::TIMESTAMPTZ[])
-     AS t(connection_id, session_id, tag, reason, started_at)
+INSERT_OUTCOMES_SQL = """
+INSERT INTO client_outcomes (connection_id, session_id, started_at, video_at, ended_at, end_reason, cause, pattern, rejoin_of, run_id)
+SELECT connection_id, session_id, started_at, video_at, ended_at, end_reason, cause, pattern, rejoin_of, %(run_id)s::UUID
+FROM unnest(%(connection_id)s::UUID[], %(session_id)s::UUID[], %(started_at)s::TIMESTAMPTZ[], %(video_at)s::TIMESTAMPTZ[],
+            %(ended_at)s::TIMESTAMPTZ[], %(end_reason)s::TEXT[], %(cause)s::TEXT[], %(pattern)s::TEXT[], %(rejoin_of)s::UUID[])
+     AS t(connection_id, session_id, started_at, video_at, ended_at, end_reason, cause, pattern, rejoin_of)
 """
 
+INSERT_PROCESSED_SQL = """
+INSERT INTO processed_sessions (session_id, last_event_at, closed_by, run_id)
+SELECT session_id, last_event_at, closed_by, %(run_id)s::UUID
+FROM unnest(%(session_id)s::UUID[], %(last_event_at)s::TIMESTAMPTZ[], %(closed_by)s::TEXT[]) AS t(session_id, last_event_at, closed_by)
+"""
 
-def save_connection_tags(conn, connections, run_id):         # Saves a batch of client connections to connection_tags in one call
-    parameters = {
-        "ids": list(connections.keys()),
-        "sessions": [connection["session_id"] for connection in connections.values()],
-        "tags": [connection["tag"] for connection in connections.values()],
-        "reasons": [connection["reason"] for connection in connections.values()],
-        "started": [connection["started_at"] for connection in connections.values()],
+EVENT_COLUMNS = ("id", "session_id", "connection_id", "recorded_at", "source", "level", "event", "signature", "category", "period")
+OUTCOME_COLUMNS = ("connection_id", "session_id", "started_at", "video_at", "ended_at", "end_reason", "cause", "pattern", "rejoin_of")
+
+
+def columns(rows, names):                                    # [{...}, {...}] -> {name: [value, value]} for an unnest insert
+    return {name: [row[name] for row in rows] for name in names}
+
+
+def save_sessions(conn, ready, client_events, outcomes, run_id):   # Replaces the results of these sessions in one go; ready = [(session_id, last_event_at, closed_by)]
+    ids = [session_id for session_id, _, _ in ready]
+    for sql in DELETE_SQL:
+        conn.execute(sql, {"ids": ids})
+    if client_events:
+        conn.execute(INSERT_EVENTS_SQL, {**columns(client_events, EVENT_COLUMNS), "run_id": run_id})
+    if outcomes:
+        conn.execute(INSERT_OUTCOMES_SQL, {**columns(outcomes, OUTCOME_COLUMNS), "run_id": run_id})
+    conn.execute(INSERT_PROCESSED_SQL, {
+        "session_id": ids,
+        "last_event_at": [last_event_at for _, last_event_at, _ in ready],
+        "closed_by": [closed_by for _, _, closed_by in ready],
         "run_id": run_id,
-    }
-    conn.execute(SAVE_CONNECTIONS_SQL, parameters)
+    })
 
 
 # Sessions with events newer than the newest event session_facts already has, minus 1 day in case an event is stored well after its recorded time (just facts all catches anything older); oldest first.
@@ -131,7 +144,7 @@ FINISH_RUN_SQL = """
 UPDATE pipeline_runs
 SET finished_at = now(),
     status = %(status)s,
-    sessions_tagged = (SELECT count(*) FROM session_tags WHERE run_id = %(run_id)s),
+    sessions_tagged = (SELECT count(*) FROM processed_sessions WHERE run_id = %(run_id)s),
     error = %(error)s
 WHERE run_id = %(run_id)s
 """

@@ -1,124 +1,68 @@
 # Command output examples
 
-These are **anonymized examples based on local test output**, not live results. Values change as new telemetry is processed. Long outputs are shortened here; the actual SQL client prints its full query results.
+The numbers below are what the pipeline should produce on the **2026-11-03 telemetry backup** (data up to 2026-10-17 08:44:56 UTC). They were worked out in SQL from the raw events with the same rules before the first run, so a run on that backup should match them exactly. On other data the numbers differ; the shape doesn't.
 
 ## Setup and processing
 
-`just setup` creates missing derived tables. It does not import GameArena telemetry.
+`just setup` creates the pipeline's tables if missing. It does not import telemetry and never touches the stats table.
 
 ```text
-$ just run 20
+$ just run
 Pipeline started: database gamearena_analytics on 127.0.0.1:26257, batch size 200
-Saved 20 sessions and 31 client connections (total 20 sessions)
-Done. 20 sessions tagged this round
+Saved 200 sessions: ... client connections, ... client warn/error events (total 200 sessions)
+...
+Done. 6536 sessions classified this round
 Pipeline stopped
 ```
 
-`just run` processes the rest. `just live` polls for new ended sessions; Ctrl+C stops it. `just status` reports progress:
+6,536 of the 6,546 sessions are ready. The other 10 were still open when the backup was taken (no `session_ended` and active in the last 2 hours, or ended less than 10 minutes before the newest event), so they wait.
+
+`just live` keeps classifying sessions as they become ready; Ctrl+C stops it. `just status`:
 
 ```text
-Tagged sessions: 6,501 (connected 5,614, failed 879, no_attempt 8)
-Tagged client connections: 9,829 (connected 7,533, not_connected 2,109, unknown 187)
-Sessions waiting to be tagged: 0
+Client connections (video, how it ended):
+  video     client_closed    4,056
+  video     host_left        2,638
+  video     client_vanished  331
+  video     error            204
+  video     network_lost     167
+  video     server_closed    150
+  video     no_end_recorded  8
+  no video  error            867
+  no video  client_closed    682
+  no video  host_left        542
+  no video  server_closed    94
+  no video  client_vanished  82
+  no video  network_lost     39
+  no video  no_end_recorded  2
+Uncategorized client warn/error events: 0 (0 different signatures)
+Sessions processed: 6,536; not processed yet (still open, or new events since): 10
 ```
+
+9,862 client connections: 7,554 with video, 2,308 without. Of the connections with video, 6,694 (89%) ended normally (`client_closed` or `host_left`).
 
 ## Validation: `just check`
 
-The first result checks sessions; the second checks client connections. A fully processed *unchanged* dataset should have zero pending eligible records and zero mismatches. `no_end_event` is not a mismatch.
+Every `*_missing`, `*_extra` and `*_wrong` must be 0. The fourth result lists uncategorized signatures (empty on this backup: every warn/error signature in it has a rule).
 
 ```text
-ended_sessions | no_end_event | tagged | not_tagged_yet | tags_wrong | reasons_wrong | dates_wrong
-          6501 |           45 |   6501 |              0 |          0 |             0 |           0
+client_connections | outcomes_missing | outcomes_extra | video_wrong | ended_wrong | no_end_wrong | host_left_wrong
+              9862 |                0 |              0 |           0 |           0 |            0 |               0
 
-client_connections | tagged | not_tagged_yet | sessions_wrong | tags_wrong | reasons_wrong | dates_wrong
-              9829 |   9829 |              0 |              0 |          0 |             0 |           0
+client_problem_events | events_missing | events_extra | after_end_wrong | no_connection_wrong
+                46693 |              0 |            0 |               0 |                   0
+
+processed_sessions | stale_sessions
+              6536 |              0
 ```
 
-## Main analytics: `just report`
+## `just report`
 
-**1. Session outcomes** — one session counts once, even if it had several client connections.
-
-```text
-sessions | connected | failed | no_attempt | connected_percent
-    6501 |      5614 |    879 |          8 |              86.4
-```
-
-**2. Client connection outcomes** — one connection ID counts once; unsuccessful connections can belong to sessions that ultimately connected.
-
-```text
-client_connections | connected | not_connected | unknown | connected_percent
-              9829 |      7533 |          2109 |     187 |              76.6
-```
-
-**3. Failed session reasons** — our classification for each unsuccessful session, not an application error log.
-
-```text
-reason                  | failed_sessions | percent_of_failed
-setup_error             |             342 |              38.9
-no_video                |             267 |              30.4
-video_connection_failed |             155 |              17.6
-someone_never_joined    |             110 |              12.5
-error_while_connecting  |               5 |               0.6
-```
-
-**4. Unsuccessful client connection reasons** — counts individual connection IDs, not failed sessions. A successful session can appear here.
-
-```text
-reason                  | not_connected_connections | affected_sessions | in_connected_sessions
-no_video                |                      1279 |               793 |                   713
-video_connection_failed |                       791 |               271 |                   230
-error_while_connecting  |                        39 |                19 |                    32
-```
-
-`in_connected_sessions` counts **connections belonging to successful sessions**, not distinct successful sessions. The displayed sample abbreviates the actual output columns; the full query also prints `percent_of_not_connected`.
-
-## Daily trends: `just trends`
-
-These are the two daily versions of the outcome summaries. Dates use UTC. Rows are omitted below for readability; the real command prints all dates.
-
-```text
-day        | sessions | connected | failed | no_attempt | connected_percent
-2026-10-15 |      345 |       309 |     36 |          0 |              89.6
-2026-10-16 |      325 |       290 |     35 |          0 |              89.2
-... other dates omitted ...
-(63 rows in the referenced local dataset)
-
-day        | client_connections | connected | not_connected | unknown | connected_percent
-2026-10-15 |                571 |       429 |           138 |       4 |              75.1
-2026-10-16 |                472 |       356 |           113 |       3 |              75.4
-... other dates omitted ...
-(61 rows in the referenced local dataset)
-```
-
-## Diagnostic application errors: `just errors`
-
-This shows the **last explicit** `pipeline.connect.failure` for each failed session with an error event. These are a subset of the failed sessions already counted in report 3. Actual messages are omitted from this public example.
-
-```text
-session_reason         | error_code | phase       | stage     | error_text    | affected_sessions
-setup_error            | 500        | pre-connect | Session   | <hidden>      | 324
-error_while_connecting | 500        | connecting  | Websocket | <hidden>      |   3
-```
-
-## Raw generated records: `just tables`
-
-Shows up to **10 rows each** from `session_tags`, `connection_tags`, and `pipeline_runs`. These are database rows, not new analytics reports.
-
-```text
-session_id | tag       | reason       | started_at   | run_id
-SESSION_01 | connected | NULL         | <timestamp>  | RUN_01
-SESSION_02 | failed    | setup_error  | <timestamp>  | RUN_01
-... remaining preview rows omitted ...
-
-connection_id | session_id | tag           | reason    | started_at   | run_id
-CONNECTION_01 | SESSION_01 | connected     | NULL      | <timestamp>  | RUN_01
-CONNECTION_02 | SESSION_01 | not_connected | no_video  | <timestamp>  | RUN_01
-... remaining preview rows omitted ...
-
-run_id | started_at  | finished_at | status | sessions_tagged | error
-RUN_01 | <timestamp> | <timestamp> | ok     |            6501 | NULL
-```
+1. Client connections by video and `end_reason` (the same numbers as `just status`, with the percent of each group).
+2. Connections that ended by an error, by `cause` (the error's category).
+3. The 20 most common problem patterns, e.g. `ws_retry > ws_disconnected > ice_disconnected > webrtc_failed`.
+4. Rejoins: connections that started within 10 s of another one in the same session ending.
 
 ## Other commands
 
-`just explore` displays the source schema and available event names. `just sql` opens an interactive SQL shell; exit with `\q`. `just dashboard` starts the dashboard at http://localhost:3000 (Ctrl+C stops it); it shows the same numbers as `just report`, plus the sessions behind each failure reason. `just reset` deletes derived records only and is for **disposable local databases**, never shared environments. See [RUNBOOK.md](RUNBOOK.md) for installation and troubleshooting.
+`just errors` lists every client warn/error signature with its category and how many happened before video, during video, after the end, or with no connection; uncategorized first. `just trends` is client connections per day. `just tables` shows ten rows of each table the pipeline writes. `just reclassify` (after changing `backend/pipeline/rules.py`) makes the next `just run` classify every session again. `just explore` shows the source schema; `just sql` opens a SQL shell (`\q` to leave). `just reset` deletes the pipeline's rows and is for **disposable local databases** only. See [RUNBOOK.md](RUNBOOK.md) for installation and troubleshooting.

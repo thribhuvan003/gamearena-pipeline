@@ -1,148 +1,66 @@
--- check.sql (just check): works out every tag, reason and start time again from the raw events in plain SQL and compares them with what the pipeline saved. Every *_wrong must be 0; not_tagged_yet is 0 after a full run.
+-- check.sql (just check): works the client-level results out again from the raw events in plain SQL, independently of the Python,
+-- and compares. Every *_missing, *_extra and *_wrong must be 0. stale_sessions is 0 when no session has events newer than its last processing.
+-- Plain SQL: runs on CockroachDB and on PostgreSQL (the integration test runs it).
 
--- Check 1, sessions: the same rules as tags.py tag_session / failure_reason, compared with session_tags. no_end_event = sessions that never sent session_ended, so they can't be tagged.
-WITH ended AS (
-    SELECT session_id, min(recorded_at) AS ended_at
-    FROM session_telemetry_events
-    WHERE event_type = 'session_ended'
-    GROUP BY session_id
-),
-sessions AS (
-    SELECT s.session_id,
-           min(e.recorded_at) AS started_at,
-           CASE
-               WHEN bool_or(e.payload->>'event' = 'pipeline.connect.success') THEN 'connected'
-               WHEN bool_or(e.payload->>'event' = 'pipeline.connect.attempt') THEN 'failed'
-               ELSE 'no_attempt'
-           END AS tag,
-           bool_or(e.payload->>'event' = 'webrtc.connection.state' AND e.payload->>'state' = 'failed') AS video_failed,
-           bool_or(e.event_type = 'host_connected') AS host_joined,
-           bool_or(e.event_type = 'client_connected') AS client_joined
-    FROM ended s
-    JOIN session_telemetry_events e ON e.session_id = s.session_id
-    WHERE e.recorded_at <= s.ended_at
-    GROUP BY s.session_id
-),
-last_error AS (
-    SELECT DISTINCT ON (e.session_id) e.session_id, e.payload->>'phase' AS phase
-    FROM ended s
-    JOIN session_telemetry_events e ON e.session_id = s.session_id
-    WHERE e.payload->>'event' = 'pipeline.connect.failure'
-      AND e.recorded_at <= s.ended_at
-    ORDER BY e.session_id, e.recorded_at DESC, e.id DESC
-),
-expected AS (
-    SELECT x.session_id,
-           x.started_at,
-           x.tag,
-           CASE
-               WHEN x.tag <> 'failed' THEN NULL
-               WHEN l.phase = 'pre-connect' THEN 'setup_error'
-               WHEN l.phase = 'connecting' THEN 'error_while_connecting'
-               WHEN l.phase IS NOT NULL THEN 'error_other'
-               WHEN x.video_failed THEN 'video_connection_failed'
-               WHEN NOT (x.host_joined AND x.client_joined) THEN 'someone_never_joined'
-               ELSE 'no_video'
-           END AS reason
-    FROM sessions x
-    LEFT JOIN last_error l USING (session_id)
-)
-SELECT count(*) AS ended_sessions,
-       (SELECT count(DISTINCT session_id) FROM session_telemetry_events) - count(*) AS no_end_event,
-       count(t.session_id) AS tagged,
-       count(*) FILTER (WHERE t.session_id IS NULL) AS not_tagged_yet,
-       count(*) FILTER (WHERE t.tag <> x.tag) AS tags_wrong,
-       count(*) FILTER (WHERE t.session_id IS NOT NULL AND t.reason IS DISTINCT FROM x.reason) AS reasons_wrong,
-       count(*) FILTER (WHERE t.session_id IS NOT NULL AND t.started_at IS DISTINCT FROM x.started_at) AS dates_wrong
-FROM expected x
-LEFT JOIN session_tags t USING (session_id);
-
--- Check 2, client connections: the same rules as tags.py tag_connection / failure_reason, compared with connection_tags; sessions_wrong = a connection saved under the wrong session.
-WITH ended AS (
-    SELECT session_id, min(recorded_at) AS ended_at
-    FROM session_telemetry_events
-    WHERE event_type = 'session_ended'
-    GROUP BY session_id
-),
-connections AS (
+-- Check 1, client connections: one outcome per client connection in a processed session; its video time, end time and host_left reason.
+WITH conn AS (
     SELECT e.connection_id,
            e.session_id,
-           min(e.recorded_at) AS started_at,
-           CASE
-               WHEN bool_or(e.payload->>'event' = 'pipeline.connect.success') THEN 'connected'
-               WHEN count(*) FILTER (WHERE e.source <> 'system') = 0 THEN 'unknown'
-               ELSE 'not_connected'
-           END AS tag,
-           bool_or(e.payload->>'event' = 'webrtc.connection.state' AND e.payload->>'state' = 'failed') AS video_failed
-    FROM ended s
-    JOIN session_telemetry_events e ON e.session_id = s.session_id
-    WHERE e.connection_role = 'client'
-      AND e.connection_id IS NOT NULL
-      AND e.recorded_at <= s.ended_at
+           min(e.recorded_at) FILTER (WHERE e.source::TEXT = 'client' AND e.payload->>'event' = 'media.first_decode') AS video_at,
+           max(e.recorded_at) FILTER (WHERE e.event_type::TEXT = 'client_disconnected') AS ended_at
+    FROM session_telemetry_events e
+    JOIN processed_sessions p ON p.session_id = e.session_id
+    WHERE e.connection_role::TEXT = 'client' AND e.connection_id IS NOT NULL
     GROUP BY e.connection_id, e.session_id
 ),
-last_error AS (
-    SELECT DISTINCT ON (e.connection_id) e.connection_id, e.payload->>'phase' AS phase
-    FROM ended s
-    JOIN session_telemetry_events e ON e.session_id = s.session_id
-    WHERE e.payload->>'event' = 'pipeline.connect.failure'
-      AND e.connection_role = 'client'
-      AND e.connection_id IS NOT NULL
-      AND e.recorded_at <= s.ended_at
-    ORDER BY e.connection_id, e.recorded_at DESC, e.id DESC
-),
-expected AS (
-    SELECT c.connection_id,
-           c.session_id,
-           c.started_at,
-           c.tag,
-           CASE
-               WHEN c.tag <> 'not_connected' THEN NULL
-               WHEN l.phase = 'pre-connect' THEN 'setup_error'
-               WHEN l.phase = 'connecting' THEN 'error_while_connecting'
-               WHEN l.phase IS NOT NULL THEN 'error_other'
-               WHEN c.video_failed THEN 'video_connection_failed'
-               ELSE 'no_video'
-           END AS reason
-    FROM connections c
-    LEFT JOIN last_error l USING (connection_id)
+host_end AS (
+    SELECT DISTINCT c.connection_id
+    FROM conn c
+    JOIN session_telemetry_events h ON h.session_id = c.session_id
+     AND h.event_type::TEXT IN ('host_disconnected', 'session_ended')
+     AND h.recorded_at BETWEEN c.ended_at - INTERVAL '5 seconds' AND c.ended_at + INTERVAL '5 seconds'
 )
 SELECT count(*) AS client_connections,
-       count(t.connection_id) AS tagged,
-       count(*) FILTER (WHERE t.connection_id IS NULL) AS not_tagged_yet,
-       count(*) FILTER (WHERE t.session_id <> x.session_id) AS sessions_wrong,
-       count(*) FILTER (WHERE t.tag <> x.tag) AS tags_wrong,
-       count(*) FILTER (WHERE t.connection_id IS NOT NULL AND t.reason IS DISTINCT FROM x.reason) AS reasons_wrong,
-       count(*) FILTER (WHERE t.started_at <> x.started_at) AS dates_wrong
-FROM expected x
-LEFT JOIN connection_tags t USING (connection_id);
+       count(*) FILTER (WHERE o.connection_id IS NULL) AS outcomes_missing,
+       (SELECT count(*) FROM client_outcomes x WHERE NOT EXISTS (SELECT 1 FROM conn WHERE conn.connection_id = x.connection_id)) AS outcomes_extra,
+       count(*) FILTER (WHERE o.video_at IS DISTINCT FROM c.video_at) AS video_wrong,
+       count(*) FILTER (WHERE o.ended_at IS DISTINCT FROM c.ended_at) AS ended_wrong,
+       count(*) FILTER (WHERE (c.ended_at IS NULL) <> (o.end_reason = 'no_end_recorded')) AS no_end_wrong,
+       count(*) FILTER (WHERE c.ended_at IS NOT NULL AND (h.connection_id IS NOT NULL) <> (o.end_reason = 'host_left')) AS host_left_wrong
+FROM conn c
+LEFT JOIN client_outcomes o ON o.connection_id = c.connection_id
+LEFT JOIN host_end h ON h.connection_id = c.connection_id;
 
--- Check 3, facts: session_facts and error_events counted again from the raw events in plain SQL. Every *_wrong must be 0; sessions_missing is 0 after a refresh (just facts).
+-- Check 2, client warn/error events: every one in a processed session is stored once, and after_end means after its connection's final disconnect.
 WITH raw AS (
-    SELECT session_id,
-           count(*) AS events,
-           bool_or(event_type = 'session_ended') AS has_end,
-           count(*) FILTER (WHERE coalesce(payload->>'event', event_type::STRING) = 'pipeline.connect.attempt') AS attempts,
-           count(*) FILTER (WHERE event_type = 'client_reconnected') AS reconnects,
-           min(recorded_at) FILTER (WHERE coalesce(payload->>'event', event_type::STRING) = 'pipeline.connect.failure') AS first_failure,
-           max(recorded_at) FILTER (WHERE coalesce(payload->>'event', event_type::STRING) = 'pipeline.connect.failure') AS last_failure,
-           min(recorded_at) FILTER (WHERE coalesce(payload->>'event', event_type::STRING) = 'pipeline.connect.success') AS first_success,
-           max(recorded_at) FILTER (WHERE coalesce(payload->>'event', event_type::STRING) = 'pipeline.connect.success') AS last_success,
-           max(recorded_at) AS last_event_at,
-           count(*) FILTER (WHERE level = 'error') AS errors
-    FROM session_telemetry_events
-    GROUP BY session_id
-),
-copied AS (
-    SELECT session_id, count(*) AS errors FROM error_events GROUP BY session_id
+    SELECT e.id, e.recorded_at, e.connection_id
+    FROM session_telemetry_events e
+    JOIN processed_sessions p ON p.session_id = e.session_id
+    WHERE e.level::TEXT IN ('warn', 'error')
+      AND ((e.connection_id IS NOT NULL AND e.connection_role::TEXT = 'client')
+           OR (e.connection_id IS NULL AND e.source::TEXT = 'client'))
 )
-SELECT count(*) AS sessions_with_events,
-       count(*) FILTER (WHERE f.session_id IS NULL) AS sessions_missing,
-       count(*) FILTER (WHERE f.events <> r.events OR f.has_end <> r.has_end OR f.attempts <> r.attempts OR f.reconnects <> r.reconnects) AS counts_wrong,
-       count(*) FILTER (WHERE f.first_failure IS DISTINCT FROM r.first_failure OR f.last_failure IS DISTINCT FROM r.last_failure
-                           OR f.first_success IS DISTINCT FROM r.first_success OR f.last_success IS DISTINCT FROM r.last_success
-                           OR f.last_event_at <> r.last_event_at) AS times_wrong,
-       count(*) FILTER (WHERE coalesce(c.errors, 0) <> r.errors) AS errors_wrong
+SELECT count(*) AS client_problem_events,
+       count(*) FILTER (WHERE s.id IS NULL) AS events_missing,
+       (SELECT count(*) FROM client_events x WHERE NOT EXISTS (SELECT 1 FROM raw WHERE raw.id = x.id)) AS events_extra,
+       count(*) FILTER (WHERE s.id IS NOT NULL AND r.connection_id IS NOT NULL
+                          AND (s.period = 'after_end') <> (o.ended_at IS NOT NULL AND r.recorded_at > o.ended_at)) AS after_end_wrong,
+       count(*) FILTER (WHERE s.id IS NOT NULL AND (r.connection_id IS NULL) <> (s.period = 'no_connection')) AS no_connection_wrong
 FROM raw r
-LEFT JOIN session_facts f USING (session_id)
-LEFT JOIN copied c USING (session_id);
+LEFT JOIN client_events s ON s.id = r.id
+LEFT JOIN client_outcomes o ON o.connection_id = r.connection_id;
+
+-- Check 3, processing: sessions with events newer than their last processing (they are picked up when ready again).
+SELECT count(*) AS processed_sessions,
+       count(*) FILTER (WHERE r.last_event_at > p.last_event_at) AS stale_sessions
+FROM processed_sessions p
+JOIN (SELECT session_id, max(recorded_at) AS last_event_at FROM session_telemetry_events GROUP BY session_id) r
+  ON r.session_id = p.session_id;
+
+-- Check 4, rules coverage (information, not an error): client warn/error events no rule in pipeline/rules.py matches yet.
+SELECT signature, count(*) AS events, min(recorded_at) AS first_seen, max(recorded_at) AS last_seen
+FROM client_events
+WHERE category = 'uncategorized'
+GROUP BY signature
+ORDER BY events DESC
+LIMIT 20;

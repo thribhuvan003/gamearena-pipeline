@@ -1,34 +1,62 @@
--- setup.sql (just setup): creates our 5 tables if they don't exist yet; safe to run again.
+-- setup.sql (just setup): creates the pipeline's tables if they don't exist yet; safe to run again. Never touches the raw telemetry or the stats table.
+-- The first four tables are plain SQL that also runs on PostgreSQL (the integration test uses it); session_facts and error_events are CockroachDB-only.
 
--- session_tags: one row per tagged session: its tag, its reason (if it failed), when it started, and which run tagged it.
-CREATE TABLE IF NOT EXISTS session_tags (
-    session_id UUID PRIMARY KEY,
-    tag STRING NOT NULL CHECK (tag IN ('connected', 'failed', 'no_attempt')),
-    reason STRING NULL CHECK (reason IN ('setup_error', 'error_while_connecting', 'error_other',
-                                         'video_connection_failed', 'someone_never_joined', 'no_video')),
-    started_at TIMESTAMPTZ NULL,
+-- client_events: every warn/error event on the client side (a client connection's events, or client events with no connection ID), with what the pipeline made of it.
+-- signature = event · state · code · normalized text; category = the first rule in pipeline/rules.py that matches, else 'uncategorized'.
+-- period = when it happened in its connection's life: before_video, during_video, after_end (after the final disconnect), or no_connection.
+CREATE TABLE IF NOT EXISTS client_events (
+    id UUID PRIMARY KEY,
+    session_id UUID NOT NULL,
+    connection_id UUID NULL,
+    recorded_at TIMESTAMPTZ NOT NULL,
+    source TEXT NOT NULL,
+    level TEXT NOT NULL,
+    event TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    category TEXT NOT NULL,
+    period TEXT NOT NULL CHECK (period IN ('before_video', 'during_video', 'after_end', 'no_connection')),
     run_id UUID NULL
 );
+CREATE INDEX IF NOT EXISTS client_events_session ON client_events (session_id);
+CREATE INDEX IF NOT EXISTS client_events_connection ON client_events (connection_id);
+CREATE INDEX IF NOT EXISTS client_events_category ON client_events (category, recorded_at);
 
--- connection_tags: one row per client connection (a session can have several): connected, not_connected or unknown (the app sent nothing on it), why it didn't connect, when it started, and which run tagged it.
-CREATE TABLE IF NOT EXISTS connection_tags (
+-- client_outcomes: one row per client connection. video_at = the client's media.first_decode (NULL = no video).
+-- end_reason (first that applies): no_end_recorded, host_left, error (cause = that error's category), network_lost, client_vanished, server_closed, client_closed.
+-- pattern = the connection's problem categories in first-seen order up to its end ('' = none). rejoin_of = the connection it replaced.
+CREATE TABLE IF NOT EXISTS client_outcomes (
     connection_id UUID PRIMARY KEY,
     session_id UUID NOT NULL,
-    tag STRING NOT NULL CHECK (tag IN ('connected', 'not_connected', 'unknown')),
-    reason STRING NULL CHECK (reason IN ('setup_error', 'error_while_connecting', 'error_other',
-                                         'video_connection_failed', 'no_video')),
     started_at TIMESTAMPTZ NOT NULL,
+    video_at TIMESTAMPTZ NULL,
+    ended_at TIMESTAMPTZ NULL,
+    end_reason TEXT NOT NULL CHECK (end_reason IN ('no_end_recorded', 'host_left', 'error', 'network_lost',
+                                                   'client_vanished', 'server_closed', 'client_closed')),
+    cause TEXT NULL,
+    pattern TEXT NOT NULL,
+    rejoin_of UUID NULL,
     run_id UUID NULL
 );
+CREATE INDEX IF NOT EXISTS client_outcomes_session ON client_outcomes (session_id);
+CREATE INDEX IF NOT EXISTS client_outcomes_started ON client_outcomes (started_at);
+
+-- processed_sessions: which sessions the pipeline has classified, up to which event. A session is processed again when newer events arrive.
+CREATE TABLE IF NOT EXISTS processed_sessions (
+    session_id UUID PRIMARY KEY,
+    last_event_at TIMESTAMPTZ NOT NULL,
+    closed_by TEXT NOT NULL CHECK (closed_by IN ('session_ended', 'inactive')),
+    run_id UUID NULL
+);
+CREATE INDEX IF NOT EXISTS processed_sessions_last ON processed_sessions (last_event_at);
 
 -- pipeline_runs: the run history: one row per run: when it started and finished, running/ok/failed, how many it tagged, and the error if any.
 CREATE TABLE IF NOT EXISTS pipeline_runs (
     run_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     finished_at TIMESTAMPTZ NULL,
-    status STRING NOT NULL CHECK (status IN ('running', 'ok', 'failed')),
+    status TEXT NOT NULL CHECK (status IN ('running', 'ok', 'failed')),
     sessions_tagged INT8 NOT NULL DEFAULT 0,
-    error STRING NULL
+    error TEXT NULL
 );
 
 -- session_facts: one row per session with events: how many events, attempts and reconnects, its first and last failure and success, whether it sent session_ended, and its newest event. Counted from all its events and refreshed whenever new events arrive, so the dashboard never has to read every raw event.
