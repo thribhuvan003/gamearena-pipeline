@@ -1,3 +1,5 @@
+> **Archived.** This repository is no longer maintained. The pipeline and dashboard now live in **[gamearena-analytics](https://github.com/thribhuvan003/gamearena-analytics)**, which includes the client-level outcome classification from this repo's `outcome-pipeline` branch. All branches here (including `migrate-to-better-auth`) are kept read-only.
+
 # GameArena Pipeline
 
 Profiles GameArena telemetry, stores session and client outcomes in five derived CockroachDB tables, and displays the results in a Next.js dashboard.
